@@ -17,6 +17,7 @@ CRM_DOCTYPES = ("CRM Lead", "CRM Deal")
 REALTIME_EVENT = "whatsapp_chat_fix_message"
 MESSAGE = "WhatsApp Message"
 TEMPLATE = "WhatsApp Templates"
+ACCOUNT = "WhatsApp Account"
 # frappe_whatsapp saves every webhook payload here, Meta's "failed" statuses with their errors too
 WEBHOOK_LOG = "WhatsApp Notification Log"
 MAX_FAILURES_LOOKED_UP = 20
@@ -41,6 +42,7 @@ MESSAGE_FIELDS = [
 	"reference_name",
 	"template_parameters",
 	"template_header_parameters",
+	"whatsapp_account",
 ]
 
 
@@ -163,12 +165,12 @@ def _notify_agents(doc):
 
 @frappe.whitelist()
 def is_enabled() -> bool:
-	"""frappe_whatsapp has an active default outgoing account."""
+	"""frappe_whatsapp has at least one active WhatsApp Account."""
 	if not _ready() or not frappe.db.exists("DocType", "WhatsApp Account"):
 		return False
 	if not any(role in ALLOWED_ROLES for role in frappe.get_roles()):
 		return False
-	return bool(frappe.db.exists("WhatsApp Account", {"status": "Active", "is_default_outgoing": 1}))
+	return bool(frappe.db.exists(ACCOUNT, {"status": "Active"}))
 
 
 @frappe.whitelist()
@@ -203,24 +205,71 @@ def get_conversation(reference_doctype: str, reference_name: str) -> dict:
 	_add_replies(messages)
 
 	last_incoming = next((m["creation"] for m in reversed(messages) if m["type"] == "Incoming"), None)
+	last_incoming_by_account = {}
+	for message in messages:
+		if message["type"] == "Incoming" and message.get("whatsapp_account"):
+			last_incoming_by_account[message["whatsapp_account"]] = message["creation"]
+
+	accounts = get_accounts()
 	return {
 		"messages": [m for m in messages if m["content_type"] != "reaction"],
 		"to": get_recipient(reference_doc),
 		"references": [list(r) for r in references],
 		"last_incoming": last_incoming,
+		"last_incoming_by_account": last_incoming_by_account,
+		"accounts": accounts,
+		"account": _suggest_account(messages, accounts),
 	}
 
 
-@frappe.whitelist()
-def get_templates() -> list[dict]:
-	"""Approved templates for the template picker."""
-	validate_access()
+def get_accounts() -> list[dict]:
+	"""Active WhatsApp Accounts, the default outgoing one first. Tokens are never read."""
 	return frappe.get_all(
+		ACCOUNT,
+		filters={"status": "Active"},
+		fields=["name", "account_name", "is_default_outgoing"],
+		order_by="is_default_outgoing desc, account_name asc",
+	)
+
+
+def _suggest_account(messages, accounts) -> str | None:
+	"""Reply from the number the customer last wrote to, else the last one used, else the default.
+
+	WhatsApp's 24-hour window is per business number, so answering from the number the
+	customer wrote to keeps free-form replies possible.
+	"""
+	active = {a["name"] for a in accounts}
+	for direction in ("Incoming", None):
+		for message in reversed(messages):
+			if direction and message["type"] != direction:
+				continue
+			if message.get("whatsapp_account") in active:
+				return message["whatsapp_account"]
+	return accounts[0]["name"] if accounts else None
+
+
+def _active_account(whatsapp_account: str | None) -> str | None:
+	"""Check a chosen account; None lets frappe_whatsapp use its default outgoing account."""
+	if not whatsapp_account:
+		return None
+	if frappe.db.get_value(ACCOUNT, whatsapp_account, "status") != "Active":
+		frappe.throw(_("WhatsApp Account {0} is not active.").format(whatsapp_account))
+	return whatsapp_account
+
+
+@frappe.whitelist()
+def get_templates(whatsapp_account: str | None = None) -> list[dict]:
+	"""Approved templates for the template picker; with an account, only those it can send."""
+	validate_access()
+	templates = frappe.get_all(
 		TEMPLATE,
 		filters={"status": "APPROVED"},
-		fields=["name", "template_name", "language_code", "template", "header", "footer"],
+		fields=["name", "template_name", "language_code", "template", "header", "footer", "whatsapp_account"],
 		order_by="template_name asc",
 	)
+	if whatsapp_account:
+		templates = [t for t in templates if t.whatsapp_account in (None, "", whatsapp_account)]
+	return templates
 
 
 @frappe.whitelist()
@@ -232,9 +281,11 @@ def send_message(
 	reply_to: str | None = None,
 	content_type: str = "text",
 	to: str | None = None,
+	whatsapp_account: str | None = None,
 ) -> str:
 	"""Send a text or media message from a Lead or Deal; returns the WhatsApp Message name."""
 	reference_doc = validate_access(reference_doctype, reference_name)
+	whatsapp_account = _active_account(whatsapp_account)
 	to = to or get_recipient(reference_doc)
 	if not to:
 		frappe.throw(_("This record has no mobile number to send WhatsApp messages to."))
@@ -257,19 +308,35 @@ def send_message(
 			"content_type": content_type,
 		}
 	)
+	if whatsapp_account:
+		doc.whatsapp_account = whatsapp_account
 	doc.insert(ignore_permissions=True)
 	return doc.name
 
 
 @frappe.whitelist()
-def send_template(reference_doctype: str, reference_name: str, template: str, to: str | None = None) -> str:
+def send_template(
+	reference_doctype: str,
+	reference_name: str,
+	template: str,
+	to: str | None = None,
+	whatsapp_account: str | None = None,
+) -> str:
 	"""Send an approved template; frappe_whatsapp fills its variables from the record."""
 	reference_doc = validate_access(reference_doctype, reference_name)
+	whatsapp_account = _active_account(whatsapp_account)
 	to = to or get_recipient(reference_doc)
 	if not to:
 		frappe.throw(_("This record has no mobile number to send WhatsApp messages to."))
-	if frappe.db.get_value(TEMPLATE, template, "status") != "APPROVED":
+	status, template_account = frappe.db.get_value(TEMPLATE, template, ["status", "whatsapp_account"]) or (None, None)
+	if status != "APPROVED":
 		frappe.throw(_("Template {0} is not approved.").format(template))
+	if whatsapp_account and template_account and template_account != whatsapp_account:
+		frappe.throw(
+			_("Template {0} belongs to WhatsApp Account {1}. Choose that account or another template.").format(
+				template, template_account
+			)
+		)
 
 	doc = frappe.new_doc(MESSAGE)
 	doc.update(
@@ -285,6 +352,8 @@ def send_template(reference_doctype: str, reference_name: str, template: str, to
 			"to": to,
 		}
 	)
+	if whatsapp_account:
+		doc.whatsapp_account = whatsapp_account
 	doc.insert(ignore_permissions=True)
 	return doc.name
 
@@ -304,6 +373,8 @@ def react(emoji: str, reply_to: str) -> str:
 			"to": to,
 			"reply_to_message_id": reply_doc.message_id,
 			"content_type": "reaction",
+			# react from the number the message went through
+			"whatsapp_account": reply_doc.whatsapp_account,
 		}
 	)
 	doc.insert(ignore_permissions=True)

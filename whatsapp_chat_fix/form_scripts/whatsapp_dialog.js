@@ -82,7 +82,12 @@ function cfwaStatus(m) {
   return `<span class="${CFWA_BADGE} ${colour}">${cfwaEscape(label)}</span>`
 }
 
-function cfwaBubble(m) {
+function cfwaAccountName(state, name) {
+  const account = (state.accounts || []).find((a) => a.name === name)
+  return (account && (account.account_name || account.name)) || name || ''
+}
+
+function cfwaBubble(m, state) {
   const outgoing = m.type === 'Outgoing'
   const failed = cfwaIsFailed(m)
   const reply = m.reply_message
@@ -92,7 +97,9 @@ function cfwaBubble(m) {
        </div>`
     : ''
   const status = cfwaStatus(m)
-  const meta = cfwaEscape(cfwaTime(m.creation)) + (status ? ` ${status}` : '')
+  // With several accounts in one thread, show which number each message used
+  const via = state.multiAccount && m.whatsapp_account ? ` · ${cfwaEscape(cfwaAccountName(state, m.whatsapp_account))}` : ''
+  const meta = cfwaEscape(cfwaTime(m.creation)) + via + (status ? ` ${status}` : '')
   const surface = failed
     ? 'bg-surface-gray-3 border border-outline-red-2'
     : outgoing
@@ -120,20 +127,36 @@ function cfwaBody(state) {
   } else if (!state.messages.length) {
     thread = '<div class="text-ink-gray-5">No WhatsApp messages yet.</div>'
   } else {
-    thread = state.messages.map(cfwaBubble).join('')
+    state.multiAccount = new Set(state.messages.map((m) => m.whatsapp_account).filter(Boolean)).size > 1
+    thread = state.messages.map((m) => cfwaBubble(m, state)).join('')
   }
 
-  const lastIncoming = state.last_incoming ? new Date(String(state.last_incoming).replace(' ', 'T')) : null
+  // WhatsApp's 24-hour window is per business number: check the chosen account's last message
+  const accounts = state.accounts || []
+  const lastFor = accounts.length > 1 && state.account
+    ? (state.last_incoming_by_account || {})[state.account]
+    : state.last_incoming
+  const lastIncoming = lastFor ? new Date(String(lastFor).replace(' ', 'T')) : null
   const windowClosed = !lastIncoming || Date.now() - lastIncoming.getTime() > 24 * 60 * 60 * 1000
   const hint = state.loaded && windowClosed
-    ? '<div class="mt-2 text-xs text-ink-amber-6">No customer message in the last 24 hours: WhatsApp accepts only a template until the customer replies.</div>'
+    ? `<div class="mt-2 text-xs text-ink-amber-6">No customer message${accounts.length > 1 ? ' to this account' : ''} in the last 24 hours: WhatsApp accepts only a template until the customer replies.</div>`
     : ''
   const options = state.templates
     .map((t) => `<option value="${cfwaEscape(t.name)}">${cfwaEscape(t.template_name || t.name)}${t.language_code ? ` (${cfwaEscape(t.language_code)})` : ''}</option>`)
     .join('')
 
+  const from = accounts.length > 1
+    ? `<label class="mb-2 text-xs text-ink-gray-5" style="display:flex;align-items:center;gap:6px">From:
+         <select id="cfwa-account"
+           class="form-select rounded border border-outline-gray-2 bg-surface-white text-ink-gray-8" style="min-width:200px">
+           ${accounts.map((a) => `<option value="${cfwaEscape(a.name)}"${a.name === state.account ? ' selected' : ''}>${cfwaEscape(a.account_name || a.name)}${a.is_default_outgoing ? ' (default)' : ''}</option>`).join('')}
+         </select>
+       </label>`
+    : ''
+
   return `
     <div class="text-p-base">
+      ${from}
       <div class="mb-2 text-xs text-ink-gray-5">To: ${cfwaEscape(state.to || 'no mobile number on this record')}</div>
       <div id="cfwa-thread" class="rounded border border-outline-gray-2 p-2"
            style="height:45vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px">${thread}</div>
@@ -144,14 +167,17 @@ function cfwaBody(state) {
       <select id="cfwa-template"
         class="form-select mt-2 w-full rounded border border-outline-gray-2 bg-surface-white text-ink-gray-8"
         style="width:100%">
-        <option value="">Choose a template to send…</option>${options}
+        <option value="">${state.templates.length ? 'Choose a template to send…' : (accounts.length > 1 ? 'No approved templates for this account' : 'No approved templates')}</option>${options}
       </select>
     </div>`
 }
 
 async function cfwaOpen(form, doctype) {
   const name = form.doc.name
-  const state = { loaded: false, messages: [], templates: [], to: '', references: [[doctype, name]], error: '', busy: false }
+  const state = {
+    loaded: false, messages: [], templates: [], to: '', references: [[doctype, name]], error: '', busy: false,
+    accounts: [], account: null, accountChosen: false,
+  }
 
   const dialog = createDialog({
     title: `WhatsApp · ${name}`,
@@ -176,13 +202,37 @@ async function cfwaOpen(form, doctype) {
       if (newInput) newInput.value = text
       if (newSelect) newSelect.value = template
       if (thread) thread.scrollTop = thread.scrollHeight
+      const account = cfwaEl('cfwa-account')
+      if (account) account.onchange = () => chooseAccount(account.value)
     }, 0)
+  }
+
+  function chooseAccount(account) {
+    state.account = account
+    state.accountChosen = true
+    loadTemplates()
+  }
+
+  function loadTemplates() {
+    const account = state.account
+    call(`${CFWA_API}.get_templates`, { whatsapp_account: account })
+      .then((templates) => {
+        if (account !== state.account) return // a newer choice is loading
+        state.templates = templates || []
+        render()
+      })
+      .catch(() => {})
   }
 
   async function refresh() {
     try {
       const data = await call(`${CFWA_API}.get_conversation`, { reference_doctype: doctype, reference_name: name })
+      const firstLoad = !state.loaded
+      const chosen = state.accountChosen ? state.account : null
       Object.assign(state, data, { loaded: true, error: '' })
+      // keep the user's choice; otherwise follow the server's suggestion
+      if (chosen && state.accounts.some((a) => a.name === chosen)) state.account = chosen
+      if (firstLoad) loadTemplates()
     } catch (err) {
       state.error = cfwaError(err)
     }
@@ -196,7 +246,9 @@ async function cfwaOpen(form, doctype) {
     if (state.busy) return
     state.busy = true
     try {
-      await call(`${CFWA_API}.send_message`, { reference_doctype: doctype, reference_name: name, message })
+      await call(`${CFWA_API}.send_message`, {
+        reference_doctype: doctype, reference_name: name, message, whatsapp_account: state.account,
+      })
       if (input) input.value = ''
       await refresh()
     } catch (err) {
@@ -212,7 +264,9 @@ async function cfwaOpen(form, doctype) {
     if (state.busy) return
     state.busy = true
     try {
-      await call(`${CFWA_API}.send_template`, { reference_doctype: doctype, reference_name: name, template })
+      await call(`${CFWA_API}.send_template`, {
+        reference_doctype: doctype, reference_name: name, template, whatsapp_account: state.account,
+      })
       toast.success('Template sent')
       await refresh()
     } catch (err) {
@@ -232,13 +286,7 @@ async function cfwaOpen(form, doctype) {
   }
   socket?.on(CFWA_EVENT, onMessage)
 
-  call(`${CFWA_API}.get_templates`)
-    .then((templates) => {
-      state.templates = templates || []
-      render()
-    })
-    .catch(() => {})
-  await refresh()
+  await refresh() // loads the templates of the suggested account
 }
 
 async function cfwaSetup(form, doctype) {

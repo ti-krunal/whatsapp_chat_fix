@@ -26,6 +26,9 @@ On the CRM Lead and Deal pages, the **WhatsApp** button opens the conversation i
   System Managers, the WhatsApp Message for other users;
 - **Send** for text and **Send template** for approved templates; `frappe_whatsapp` fills the
   template variables from the record;
+- with more than one active WhatsApp Account, a **From** picker. It starts on the account the
+  customer last wrote to, since WhatsApp's 24-hour window is per business number. The template list
+  shows only that account's templates, and each message shows the account it went through;
 - live refresh when a message for the record arrives;
 - a warning when the customer has not written in 24 hours, since WhatsApp then accepts only a template.
 
