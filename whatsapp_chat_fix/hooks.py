@@ -237,12 +237,14 @@ doc_events = {
 
 # Request Events
 # ----------------
-# before_request = ["whatsapp_chat_fix.utils.before_request"]
+# Patch frappe_whatsapp_chatbot's AI fallback (see chatbot_patch.py) before any
+# WhatsApp Message is processed in a request or a background job.
+before_request = ["whatsapp_chat_fix.chatbot_patch.apply"]
 # after_request = ["whatsapp_chat_fix.utils.after_request"]
 
 # Job Events
 # ----------
-# before_job = ["whatsapp_chat_fix.utils.before_job"]
+before_job = ["whatsapp_chat_fix.chatbot_patch.apply"]
 # after_job = ["whatsapp_chat_fix.utils.after_job"]
 
 # User Data Protection

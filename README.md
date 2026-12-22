@@ -36,6 +36,21 @@ On the server:
 - assigned agents get a CRM notification for each incoming message;
 - the Sales Manager and Sales User roles get access to `WhatsApp Message` and `WhatsApp Templates`.
 
+With [frappe_whatsapp_chatbot](https://github.com/shridarpatil/frappe_whatsapp_chatbot) and its AI
+reply enabled:
+
+- Anthropic replies work with current Claude models. The chatbot app read only the first block of
+  the answer, which is a thinking block on those models, so every AI reply failed and the customer
+  got the Default Response. WhatsApp Chat Fix reads the text blocks, asks for low effort on models
+  that support it, and installs the `anthropic` package.
+- When the AI reply fails, a number gets the Default Response at most once every 6 hours. Set
+  `whatsapp_chat_fix_fallback_hours` in `site_config.json` to change the window.
+- Each time that fallback is sent, every enabled Sales Manager gets a Desk notification with the
+  number and the message, so a person replies.
+
+With the AI reply enabled, the Default Response is sent only when the AI fails. Write it as an
+"our team will get back to you" message.
+
 ### Requirements
 
 - Frappe v16

@@ -12,6 +12,9 @@ readme = "README.md"
 dynamic = ["version"]
 dependencies = [
     # "frappe~=16.0.0" # Installed and managed by bench.
+    # frappe_whatsapp_chatbot lists its AI SDKs only as optional extras, which bench
+    # and Frappe Cloud never install. Install the Anthropic SDK for its AI fallback.
+    "anthropic>=0.18.0",
 ]
 
 [build-system]
