@@ -1,0 +1,12 @@
+/* Frappe v16 Desk has no top navbar, so whatsapp_chat never adds its navbar icon
+   and hides the floating bubble with .d-none. Show the bubble instead. */
+#chat-bubble .chat-bubble.d-none {
+  display: flex !important;
+}
+
+/* Keep whatsapp_chat mobile behaviour: closed bubble hidden, cross button used */
+@media (max-width: 576px) {
+  #chat-bubble .chat-bubble-closed.d-none {
+    display: none !important;
+  }
+}
